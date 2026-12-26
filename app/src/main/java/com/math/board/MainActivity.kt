@@ -144,6 +144,7 @@ class MainActivity : Activity() {
         for ((name, c) in listOf("أسود" to Color.BLACK, "أحمر" to Color.RED, "أزرق" to Color.BLUE))
             button(name) { board.color = c }.setTextColor(c)
         button("السمك") { board.penW = if (board.penW >= 7f) 2f else board.penW + 2f; it.text = "السمك ${board.penW.toInt()}" }
+        button("حوّل") { Recognizer.convert(this, board.pages[board.page]) }
         button("الشبكة") { board.grid = !board.grid; board.invalidate() }
         button("السابقة") { board.go(board.page - 1) }
         label = button("") {}
@@ -154,12 +155,70 @@ class MainActivity : Activity() {
                 .setPositiveButton("مسح") { _, _ -> board.snapshot(); board.pages[board.page].clear(); board.save(); board.invalidate() }
                 .setNegativeButton("إلغاء", null).show()
         }
+        button("حوّل") { convert() }
         refresh()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL }
         root.fitsSystemWindows = true
         root.addView(HorizontalScrollView(this).apply { addView(bar) })
         root.addView(board, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+    }
+
+    private var busy = false
+
+    private fun picture(strokes: List<Stroke>): Bitmap {
+        val box = RectF(); val r = RectF()
+        strokes.forEach { it.path.computeBounds(r, true); r.inset(-2f, -2f); box.union(r) }
+        box.inset(-24f, -24f)
+        val k = minOf(1f, 1200f / maxOf(box.width(), box.height()))
+        val bmp = Bitmap.createBitmap((box.width() * k).toInt().coerceAtLeast(1), (box.height() * k).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp); c.drawColor(Color.WHITE); c.scale(k, k); c.translate(-box.left, -box.top)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; color = Color.BLACK; strokeCap = Paint.Cap.ROUND
+            strokeWidth = maxOf(box.width(), box.height()) / 150f
+        }
+        strokes.forEach { c.drawPath(it.path, p) }
+        return bmp
+    }
+
+    private fun convert() {
+        val strokes = board.pages[board.page].toList()
+        if (busy || strokes.isEmpty()) return
+        val engine = Recognizer(filesDir)
+        if (engine.ready()) run(engine, strokes)
+        else AlertDialog.Builder(this).setMessage("تنزيل النموذج مرة واحدة (حوالي 370 ميجا). يفضل Wi-Fi.")
+            .setPositiveButton("تنزيل") { _, _ -> run(engine, strokes) }.setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun run(engine: Recognizer, strokes: List<Stroke>) {
+        busy = true
+        val wait = AlertDialog.Builder(this).setMessage("جاري العمل…").setCancelable(false).show()
+        val image = picture(strokes)
+        Thread {
+            val result = try {
+                engine.download { m -> runOnUiThread { wait.setMessage(m) } }
+                runOnUiThread { wait.setMessage("جاري قراءة المعادلة…") }
+                Result.success(engine.recognize(image))
+            } catch (x: Throwable) { Result.failure(x) }
+            runOnUiThread {
+                wait.dismiss(); busy = false
+                result.onSuccess { show(it, strokes) }
+                    .onFailure { AlertDialog.Builder(this).setMessage("خطأ: ${it.message}").setPositiveButton("حسناً", null).show() }
+            }
+        }.start()
+    }
+
+    // كل تصحيح يُحفظ مع ضرباته في ملف الخبرة
+    private fun show(latex: String, strokes: List<Stroke>) {
+        val input = EditText(this).apply { setText(latex); textDirection = View.TEXT_DIRECTION_LTR }
+        AlertDialog.Builder(this).setTitle("LaTeX").setView(input)
+            .setPositiveButton("حفظ التصحيح") { _, _ ->
+                val ink = JSONArray()
+                strokes.forEach { s -> ink.put(JSONArray().also { a -> s.pts.forEach { q -> q.forEach { a.put(it.toDouble()) } } }) }
+                val row = JSONObject().put("predicted", latex).put("correct", input.text.toString()).put("strokes", ink)
+                File(filesDir, "my-model.jsonl").appendText(row.toString() + "\n")
+            }
+            .setNegativeButton("إغلاق", null).show()
     }
 
     private fun refresh() { label.text = "${board.page + 1}/${board.pages.size}" }
